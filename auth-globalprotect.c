@@ -28,16 +28,19 @@
 #include <unistd.h>
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <grp.h>
 #include <pwd.h>
 #include <sys/inotify.h>
+#include <sys/select.h>
+#include <sys/wait.h>
 #endif
 
-#define MAX_EVENTS 2
-#define LEN_NAME 32
-#define EVENT_SIZE  ( sizeof (struct inotify_event) ) /*size of one event*/
-#define BUF_LEN     ( MAX_EVENTS * ( EVENT_SIZE + LEN_NAME ))
-
 #define GP_DATA_FILE "globalprotect.dat"
+
+/* How long to wait for the user to finish logging in in their browser
+ * before giving up, so that a failed or abandoned login can be retried. */
+#define GP_BROWSER_TIMEOUT 300
 
 struct login_context {
 	char *username;				/* Username that has already succeeded in some form */
@@ -74,28 +77,78 @@ const char *gpst_os_name(struct openconnect_info *vpninfo)
 		return "Windows";
 }
 
-static char *get_user_cache_dir(void)
-{
-	char *cache_dir;
-	int cache_dir_len;
 #ifndef _WIN32
-	struct passwd *pw = getpwuid(getuid());
-	char *home = strdup(pw->pw_dir);
-#else
-	/* TODO: Add WIN32 implementation */
-	char *home = strdup("");
+/* The user whose desktop session the login browser belongs to. That is
+ * normally just us, but "sudo openconnect" runs as root: a browser can't
+ * be opened as root in a Wayland session, and the callback helper started
+ * by the browser writes into the *invoking* user's cache directory.
+ */
+static struct passwd *gp_desktop_user(void)
+{
+	static const char * const vars[] = { "SUDO_UID", "PKEXEC_UID" };
+	struct passwd *pw;
+	int i;
+
+	if (getuid() == 0) {
+		for (i = 0; i < (int)(sizeof(vars) / sizeof(vars[0])); i++) {
+			const char *v = getenv(vars[i]);
+			char *end;
+			unsigned long id;
+
+			if (!v || !*v)
+				continue;
+			id = strtoul(v, &end, 10);
+			if (*end || !id)
+				continue;
+			pw = getpwuid((uid_t)id);
+			if (pw)
+				return pw;
+		}
+	}
+	return getpwuid(getuid());
+}
+
+/* When running as root on behalf of a desktop user, hand files we create
+ * in their home directory back to them. */
+static void gp_give_to_desktop_user(const char *path)
+{
+	struct passwd *pw = gp_desktop_user();
+
+	if (pw && getuid() == 0 && pw->pw_uid != 0 &&
+	    chown(path, pw->pw_uid, pw->pw_gid) < 0) {
+		/* Not fatal; the callback helper may still be able to write */
+	}
+}
 #endif
 
-	/* Ensure that the openconnect cache dir exists */
-	cache_dir_len = strlen(home) + strlen("/.cache/openconnect/") + 1;
-	cache_dir = malloc(cache_dir_len);
-	snprintf(cache_dir, cache_dir_len, "%s/.cache/openconnect/", home);
-	free(home);
-
+/* Returns the cache directory, without a trailing slash, or NULL */
+static char *get_user_cache_dir(void)
+{
+	char *cache_dir = NULL;
 #ifndef _WIN32
-	mkdir(cache_dir, 0700);
+	struct passwd *pw = gp_desktop_user();
+	const char *home = pw ? pw->pw_dir : getenv("HOME");
+	char *parent = NULL;
+
+	if (!home || !*home)
+		return NULL;
+
+	/* Ensure that the openconnect cache dir exists */
+	if (asprintf(&parent, "%s/.cache", home) < 0)
+		return NULL;
+	if (!mkdir(parent, 0700))
+		gp_give_to_desktop_user(parent);
+	free(parent);
+
+	if (asprintf(&cache_dir, "%s/.cache/openconnect", home) < 0)
+		return NULL;
+	if (!mkdir(cache_dir, 0700))
+		gp_give_to_desktop_user(cache_dir);
 #else
-	CreateDirectory(cache_dir, NULL);
+	/* TODO: Add WIN32 implementation */
+	cache_dir = strdup("/.cache/openconnect");
+	if (cache_dir)
+		CreateDirectory(cache_dir, NULL);
 #endif
 
 	return cache_dir;
@@ -670,7 +723,7 @@ out:
  */
 static int gpst_login(struct openconnect_info *vpninfo, int portal, struct login_context *ctx)
 {
-	int result, blind_retry = 0;
+	int result, blind_retry = 0, sso_failures = 0;
 	struct oc_text_buf *request_body = buf_alloc();
 	char *xml_buf = NULL, *orig_path;
 
@@ -735,7 +788,11 @@ static int gpst_login(struct openconnect_info *vpninfo, int portal, struct login
 		append_opt(request_body, "os-version", vpninfo->platname);
 		append_opt(request_body, "server", vpninfo->hostname);
 		append_opt(request_body, "computer", vpninfo->localname);
-		if (portal && ctx->cas_auth && vpninfo->sso_token_cookie)
+		/* A CAS token is only good for the server whose browser login
+		 * issued it. The portal's one is discarded once the portal
+		 * accepts it (below), so anything here is fresh: either the
+		 * portal's own, or one from the gateway's own browser login. */
+		if (ctx->cas_auth && vpninfo->sso_token_cookie)
 			append_opt(request_body, "token", vpninfo->sso_token_cookie);
 		if (ctx->portal_userauthcookie)
 			append_opt(request_body, "portal-userauthcookie", ctx->portal_userauthcookie);
@@ -768,6 +825,33 @@ static int gpst_login(struct openconnect_info *vpninfo, int portal, struct login
 			/* Invalid username/password; reuse same form, but blank,
 			 * unless we just did a blind retry.
 			 */
+			struct oc_form_opt *opt;
+			int is_sso = 0;
+
+			for (opt = ctx->form ? ctx->form->opts : NULL; opt; opt = opt->next)
+				if (opt->type == OC_FORM_OPT_SSO_TOKEN)
+					is_sso = 1;
+
+			/* Every round of a browser login opens a browser window;
+			 * don't keep doing that forever if the server will not
+			 * accept what the browser gives us. */
+			if (is_sso && !blind_retry && ++sso_failures >= 2) {
+				vpn_progress(vpninfo, PRG_ERR,
+					     _("Server rejected the browser login %d times; giving up\n"),
+					     sso_failures);
+				goto out;
+			}
+
+			if (blind_retry && !portal) {
+				/* The gateway refused the portal's credentials and
+				 * wants its own login: stop offering it the cookies
+				 * it has just rejected. */
+				free(ctx->portal_userauthcookie);
+				ctx->portal_userauthcookie = NULL;
+				free(ctx->portal_prelogonuserauthcookie);
+				ctx->portal_prelogonuserauthcookie = NULL;
+			}
+
 			if (ctx->form)
 				nuke_opt_values(ctx->form->opts);
 			else
@@ -790,6 +874,11 @@ static int gpst_login(struct openconnect_info *vpninfo, int portal, struct login
 				 *   OR (b) portal form was neither challenge auth nor alt-secret (SAML)
 				 */
 				portal = 0;
+				if (ctx->cas_auth) {
+					/* The portal's CAS token has been used up */
+					free(vpninfo->sso_token_cookie);
+					vpninfo->sso_token_cookie = NULL;
+				}
 				if (ctx->portal_userauthcookie || ctx->portal_prelogonuserauthcookie ||
 				    (ctx->form &&(strcmp(ctx->form->auth_id, "_challenge")) && !ctx->alt_secret)) {
 					blind_retry = 1;
@@ -921,10 +1010,19 @@ static int parse_callback_file (struct openconnect_info *vpninfo, const char *da
 	fseek(fptr, 0L, SEEK_SET);
 
 	/* Read data */
-	data = malloc(size + 1);
-	memset(data, 0, size + 1);
-	fread(data, size, 1, fptr);
+	data = size > 0 ? calloc(1, size + 1) : NULL;
+	if (!data || fread(data, 1, size, fptr) != (size_t)size) {
+		vpn_progress(vpninfo, PRG_ERR,
+			     _("Browser callback file %s is empty or unreadable\n"), data_file);
+		free(data);
+		fclose(fptr);
+		return -EINVAL;
+	}
 	fclose(fptr);
+
+	/* Drop trailing whitespace */
+	while (size > 0 && isspace((unsigned char)data[size - 1]))
+		data[--size] = 0;
 
 	if (strstr(data, "cas-as=")) {
 		char *token = strstr (data, "token=");
@@ -946,6 +1044,7 @@ static int parse_callback_file (struct openconnect_info *vpninfo, const char *da
 			vpninfo->sso_username = saml_username;
 		}
 
+		free(vpninfo->sso_token_cookie);
 		vpninfo->sso_token_cookie = strdup(token + 6);
 		free(data);
 
@@ -957,7 +1056,7 @@ static int parse_callback_file (struct openconnect_info *vpninfo, const char *da
 	xml = openconnect_base64_decode (&len, data);
 	free(data);
 
-	vpn_progress(vpninfo, PRG_INFO, "xml (%d): %s\n", len, (char*)xml);
+	vpn_progress(vpninfo, PRG_DEBUG, "xml (%d): %s\n", len, (char*)xml);
 
 	xml_doc = xmlReadMemory((char*)xml, len, NULL, NULL, XML_PARSE_NOERROR|XML_PARSE_RECOVER);
 	free(xml);
@@ -978,7 +1077,7 @@ static int parse_callback_file (struct openconnect_info *vpninfo, const char *da
 		 */
 		if (!xmlnode_get_val(x, "comment", &comment)) {
 			/* Create a parent xml node for parsing */
-			char *buf = malloc(strlen("<parent>") + strlen(comment) + strlen("</parent>"));
+			char *buf = malloc(strlen("<parent>") + strlen(comment) + strlen("</parent>") + 1);
 
 			strcpy(buf, "<parent>");
 			strcat(buf, comment);
@@ -1004,7 +1103,7 @@ static int parse_callback_file (struct openconnect_info *vpninfo, const char *da
 	}
 
 	if (prelogin_cookie) {
-		vpn_progress(vpninfo, PRG_INFO, "prelogin_cookie: %s\n", prelogin_cookie);
+		vpn_progress(vpninfo, PRG_DEBUG, "prelogin_cookie: %s\n", prelogin_cookie);
 		free(vpninfo->sso_token_cookie);
 		free(vpninfo->sso_cookie_value);
 		vpninfo->sso_token_cookie = strdup("prelogin_cookie");
@@ -1014,102 +1113,283 @@ static int parse_callback_file (struct openconnect_info *vpninfo, const char *da
 	return 0;
 }
 
+#ifndef _WIN32
+/* Open @uri in the desktop user's default browser, without going through
+ * a shell (SAML URLs are long and not ours to trust) and without leaving
+ * a zombie behind. Returns 0 if xdg-open was started.
+ */
+static int gp_spawn_browser(struct openconnect_info *vpninfo, const char *uri)
+{
+	struct passwd *pw = gp_desktop_user();
+	int drop = pw && getuid() == 0 && pw->pw_uid != 0;
+	int errpipe[2];
+	int err = 0, status;
+	pid_t pid;
+
+	if (pipe(errpipe) < 0)
+		return -errno;
+	fcntl(errpipe[0], F_SETFD, FD_CLOEXEC);
+	fcntl(errpipe[1], F_SETFD, FD_CLOEXEC);
+
+	pid = fork();
+	if (pid < 0) {
+		err = errno;
+		close(errpipe[0]);
+		close(errpipe[1]);
+		return -err;
+	}
+
+	if (!pid) {
+		int nullfd;
+
+		/* Detach, so the browser outlives us and is never our zombie */
+		pid = fork();
+		if (pid)
+			_exit(pid < 0 ? 1 : 0);
+		setsid();
+
+		if (drop) {
+			char buf[128];
+
+			if (initgroups(pw->pw_name, pw->pw_gid) ||
+			    setgid(pw->pw_gid) || setuid(pw->pw_uid))
+				goto child_fail;
+
+			/* sudo strips the variables which locate the user's
+			 * (Wayland) session; put them back. */
+			setenv("HOME", pw->pw_dir, 1);
+			setenv("USER", pw->pw_name, 1);
+			setenv("LOGNAME", pw->pw_name, 1);
+
+			snprintf(buf, sizeof(buf), "/run/user/%u", (unsigned)pw->pw_uid);
+			if (!access(buf, X_OK)) {
+				char sock[160];
+				int i;
+
+				setenv("XDG_RUNTIME_DIR", buf, 1);
+				snprintf(sock, sizeof(sock), "unix:path=%s/bus", buf);
+				setenv("DBUS_SESSION_BUS_ADDRESS", sock, 0);
+
+				for (i = 0; i < 4 && !getenv("WAYLAND_DISPLAY"); i++) {
+					char name[32];
+
+					snprintf(name, sizeof(name), "wayland-%d", i);
+					snprintf(sock, sizeof(sock), "%s/%s", buf, name);
+					if (!access(sock, F_OK)) {
+						setenv("WAYLAND_DISPLAY", name, 1);
+						setenv("XDG_SESSION_TYPE", "wayland", 0);
+					}
+				}
+			}
+		}
+
+		/* Front-ends such as the NetworkManager auth dialog talk to
+		 * their parent over stdout; keep the browser off it. */
+		nullfd = open("/dev/null", O_RDWR);
+		if (nullfd >= 0) {
+			dup2(nullfd, 0);
+			dup2(nullfd, 1);
+			if (nullfd > 2)
+				close(nullfd);
+		}
+
+		if (drop) {
+			/* The environment sudo left us lacks what xdg-open
+			 * needs to recognise the desktop (KDE_SESSION_VERSION
+			 * and friends). The user's systemd instance has the
+			 * real session environment, so launch from there and
+			 * only fall back to a direct xdg-open if that fails. */
+			pid = fork();
+			if (!pid) {
+				execlp("systemd-run", "systemd-run", "--user", "--quiet",
+				       "--collect", "--", "xdg-open", uri, (char *)NULL);
+				_exit(127);
+			}
+			if (pid > 0) {
+				while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+					;
+				if (WIFEXITED(status) && !WEXITSTATUS(status))
+					_exit(0);
+			}
+		}
+
+		execlp("xdg-open", "xdg-open", uri, (char *)NULL);
+	child_fail:
+		err = errno;
+		if (write(errpipe[1], &err, sizeof(err)) < 0) {
+			/* Nothing more we can do */
+		}
+		_exit(127);
+	}
+
+	close(errpipe[1]);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+	/* EOF means the exec succeeded (pipe closed by O_CLOEXEC) */
+	if (read(errpipe[0], &err, sizeof(err)) != sizeof(err))
+		err = 0;
+	close(errpipe[0]);
+
+	if (err)
+		vpn_progress(vpninfo, PRG_ERR,
+			     _("Failed to run xdg-open: %s\n"), strerror(err));
+	return -err;
+}
+#endif
+
 int gpst_handle_external_browser(struct openconnect_info *vpninfo)
 {
 	int ret = -1;
 	char *data_file = NULL;
 	char *uri = NULL;
 	char *oc_cache_dir = NULL;
-	int data_file_len;
+#ifndef _WIN32
+	int fd = -1;
+	time_t deadline;
+#endif
 
 	oc_cache_dir = get_user_cache_dir ();
+	if (!oc_cache_dir) {
+		vpn_progress(vpninfo, PRG_ERR,
+			     _("Could not determine cache directory for browser login\n"));
+		return -EINVAL;
+	}
 
-	/* Create data */
-	data_file_len = strlen (oc_cache_dir) + 1 + strlen(GP_DATA_FILE) + 1;
-	data_file = malloc(data_file_len);
-	strcpy(data_file, oc_cache_dir);
-	strcat(data_file, "/");
-	strcat(data_file, GP_DATA_FILE);
+	if (asprintf(&data_file, "%s/%s", oc_cache_dir, GP_DATA_FILE) < 0) {
+		data_file = NULL;
+		ret = -ENOMEM;
+		goto finish;
+	}
 
 	/* Check whether the sso_login is actually a data field */
 	if (strlen(vpninfo->sso_login) > 22 && strncmp(vpninfo->sso_login, "data:text/html;base64,", 22) == 0) {
 		int len;
 		void *out = openconnect_base64_decode(&len, vpninfo->sso_login + 22);
-		char *tmp_file;
+		char *tmp_file = NULL;
 		FILE *file;
-		int tmp_file_len;
 
-		vpn_progress(vpninfo, PRG_INFO, "data: %s\n", vpninfo->sso_login);
+		vpn_progress(vpninfo, PRG_DEBUG, "data: %s\n", vpninfo->sso_login);
 		if (!out)
 			goto finish;
 
-		tmp_file_len = strlen(oc_cache_dir) + strlen("/saml.html") + 1;
-		tmp_file = malloc(tmp_file_len);
-		strcpy(tmp_file, oc_cache_dir);
-		strcat(tmp_file, "/saml.html");
+		if (asprintf(&tmp_file, "%s/saml.html", oc_cache_dir) < 0) {
+			free(out);
+			ret = -ENOMEM;
+			goto finish;
+		}
 		file = fopen(tmp_file, "w");
+		if (!file) {
+			vpn_progress(vpninfo, PRG_ERR, _("Failed to write %s: %s\n"),
+				     tmp_file, strerror(errno));
+			free(tmp_file);
+			free(out);
+			goto finish;
+		}
 		fwrite((char*)out, 1, len, file);
 		fclose(file);
-
+#ifndef _WIN32
+		gp_give_to_desktop_user(tmp_file);
+#endif
 		free(out);
 
-		uri = malloc(strlen("file:///") + strlen(tmp_file) + 1);
-		strcpy(uri, "file:///");
-		strcat(uri, tmp_file);
+		if (asprintf(&uri, "file://%s", tmp_file) < 0)
+			uri = NULL;
 		free(tmp_file);
 	} else {
 		uri = strdup(vpninfo->sso_login);
 	}
+	if (!uri) {
+		ret = -ENOMEM;
+		goto finish;
+	}
 
 #ifndef _WIN32
-	int fd, wd;
+	/* A callback left over from an earlier attempt must never be
+	 * mistaken for the answer to this one. */
+	unlink(data_file);
 
-	fd = inotify_init();
-	if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+	fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (fd < 0 || inotify_add_watch(fd, oc_cache_dir, IN_CLOSE_WRITE) < 0) {
+		ret = -errno;
+		vpn_progress(vpninfo, PRG_ERR, _("Could not watch %s: %s\n"),
+			     oc_cache_dir, strerror(errno));
 		goto finish;
-
-	wd = inotify_add_watch(fd, oc_cache_dir, IN_CLOSE_WRITE);
-	if (wd == -1) {
-		vpn_progress(vpninfo, PRG_DEBUG, "Could not watch : %s\n", oc_cache_dir);
-	} else {
-		vpn_progress(vpninfo, PRG_DEBUG, "Watching : %s\n", oc_cache_dir);
 	}
+	vpn_progress(vpninfo, PRG_DEBUG, "Watching : %s\n", oc_cache_dir);
 
 	if (vpninfo->open_ext_browser) {
 		ret = vpninfo->open_ext_browser(vpninfo, uri, vpninfo->cbdata);
 	} else {
 		// The open_ext_browser hook is only used in very recent nm-oc versions, so provide
 		// a fallback here rather than failing.
-		char spawn[512];
-		sprintf(spawn, "xdg-open \"%s\"&", uri);
-		ret = system(spawn);
+		ret = gp_spawn_browser(vpninfo, uri);
 	}
 
 	if (ret) {
+		/* Not fatal: the user can still open the page by hand */
 		vpn_progress(vpninfo, PRG_ERR,
 			     _("Failed to spawn external browser for %s\n"),
 			     vpninfo->sso_login);
-		goto finish;
 	}
+	vpn_progress(vpninfo, PRG_INFO,
+		     _("Waiting up to %d seconds for login in your browser. If no browser window appeared, open this address yourself:\n%s\n"),
+		     GP_BROWSER_TIMEOUT, uri);
 
-	/* TODO: Add timeout check to prevent lock up */
-	 while (1) {
-		int i = 0, length;
-		char buffer[BUF_LEN];
+	deadline = time(NULL) + GP_BROWSER_TIMEOUT;
+	while (1) {
+		/* Aligned storage for a batch of inotify events */
+		union {
+			struct inotify_event ev;
+			char buf[4096];
+		} events;
+		struct timeval tv;
+		fd_set rd_set;
+		ssize_t length, i = 0;
+		int maxfd = fd;
+		time_t now = time(NULL);
 
-		length = read(fd, buffer, BUF_LEN);
+		if (now >= deadline) {
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("Timed out waiting for browser login; please try again\n"));
+			ret = -ETIMEDOUT;
+			goto finish;
+		}
 
-		while (i < length) {
- 			struct inotify_event *event = (struct inotify_event *) &buffer[i];
+		FD_ZERO(&rd_set);
+		FD_SET(fd, &rd_set);
+		cmd_fd_set(vpninfo, &rd_set, &maxfd);
+		tv.tv_sec = deadline - now;
+		tv.tv_usec = 0;
 
-			if (event->len) {
-				if ((event->mask & IN_CLOSE_WRITE) && !(event->mask & IN_ISDIR) && strcmp(event->name, GP_DATA_FILE) == 0) {
-					vpn_progress(vpninfo, PRG_INFO, "The file %s was written.\n", event->name);
-					ret = parse_callback_file (vpninfo, data_file);
-					goto finish;
-				}
+		if (select(maxfd + 1, &rd_set, NULL, NULL, &tv) < 0) {
+			if (errno == EINTR)
+				continue;
+			ret = -errno;
+			goto finish;
+		}
+
+		if (is_cancel_pending(vpninfo, &rd_set)) {
+			vpn_progress(vpninfo, PRG_ERR, _("Browser login cancelled\n"));
+			ret = -EINTR;
+			goto finish;
+		}
+
+		if (!FD_ISSET(fd, &rd_set))
+			continue;
+
+		length = read(fd, events.buf, sizeof(events.buf));
+		while (length > 0 && i + (ssize_t)sizeof(struct inotify_event) <= length) {
+			struct inotify_event *event = (struct inotify_event *) &events.buf[i];
+
+			if (event->len && (event->mask & IN_CLOSE_WRITE) &&
+			    !(event->mask & IN_ISDIR) && !strcmp(event->name, GP_DATA_FILE)) {
+				vpn_progress(vpninfo, PRG_INFO, "The file %s was written.\n", event->name);
+				ret = parse_callback_file (vpninfo, data_file);
+				/* It holds a login token; don't leave it lying around */
+				unlink(data_file);
+				goto finish;
 			}
-			i += EVENT_SIZE + event->len;
+			i += sizeof(struct inotify_event) + event->len;
 		}
 	}
 #else
@@ -1119,14 +1399,13 @@ int gpst_handle_external_browser(struct openconnect_info *vpninfo)
 #endif
 
 finish:
-	if (uri)
-		free(uri);
-
-	if (oc_cache_dir)
-		free(oc_cache_dir);
-
-	if (data_file)
-		free(data_file);
+#ifndef _WIN32
+	if (fd >= 0)
+		close(fd);
+#endif
+	free(uri);
+	free(oc_cache_dir);
+	free(data_file);
 
 	return ret;
 }

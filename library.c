@@ -1710,10 +1710,11 @@ retry:
 		vpninfo->sso_cookie_value = NULL;
 		vpninfo->sso_username = NULL;
 
+		ret = -EINVAL;
 		if (vpninfo->proto->handle_external_browser)
 			ret = vpninfo->proto->handle_external_browser(vpninfo);
 
-		if (ret != 0) {
+		if (ret != 0 && ret != -EINTR && ret != -ETIMEDOUT) {
 			/* Handle the special Cisco external browser mode */
 			if (vpninfo->sso_browser_mode && !strcmp(vpninfo->sso_browser_mode, "external")) {
 				ret = handle_external_browser(vpninfo);
